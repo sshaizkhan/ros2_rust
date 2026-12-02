@@ -715,4 +715,116 @@ mod tests {
         assert_eq!(expected_qos.reliability, qos.reliability);
         assert_eq!(qos.reliability, QoSReliabilityPolicy::BestEffort);
     }
+
+    /// Publishes 50 messages, one every 2 ms, to a `keep_last(1)` subscription whose
+    /// callback takes 20 ms, and returns the data of every message the callback saw.
+    fn run_slow_keep_last_subscription(
+        name: &str,
+        create_subscription: impl FnOnce(&Node, &str, Arc<Mutex<Vec<i32>>>) -> Box<dyn std::any::Any>,
+    ) -> Vec<i32> {
+        use crate::*;
+        use ros_env::example_interfaces::msg::Int32;
+        use std::time::Duration;
+
+        let mut executor = Context::default().create_basic_executor();
+        let node = executor
+            .create_node(format!("{name}_node").start_parameter_services(false))
+            .unwrap();
+
+        let topic = format!("{name}_topic");
+        let topic = topic.as_str();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let _subscription = create_subscription(&node, topic, Arc::clone(&received));
+        let publisher = node
+            .create_publisher::<Int32>(topic.keep_all().reliable())
+            .unwrap();
+
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            for data in 0..50 {
+                publisher.publish(Int32 { data }).unwrap();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        executor.spin(SpinOptions::default().timeout(Duration::from_secs(3)));
+
+        let received = received.lock().unwrap().clone();
+        received
+    }
+
+    fn assert_kept_up_with_latest(received: &[i32]) {
+        assert_eq!(received.last(), Some(&49), "received: {received:?}");
+        assert!(
+            received.len() < 50,
+            "a slow callback with keep_last(1) ran for every message: {received:?}"
+        );
+    }
+
+    #[test]
+    fn test_slow_node_subscription_respects_keep_last() {
+        use crate::*;
+        use ros_env::example_interfaces::msg::Int32;
+
+        let received =
+            run_slow_keep_last_subscription("test_slow_node_sub", |node, topic, sink| {
+                let subscription = node
+                    .create_subscription::<Int32, _>(
+                        topic.keep_last(1).reliable(),
+                        move |msg: Int32| {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            sink.lock().unwrap().push(msg.data);
+                        },
+                    )
+                    .unwrap();
+                Box::new(subscription)
+            });
+        assert_kept_up_with_latest(&received);
+    }
+
+    #[test]
+    fn test_slow_async_subscription_respects_keep_last() {
+        use crate::*;
+        use ros_env::example_interfaces::msg::Int32;
+
+        let received =
+            run_slow_keep_last_subscription("test_slow_async_sub", |node, topic, sink| {
+                let subscription = node
+                    .create_async_subscription::<Int32, _>(
+                        topic.keep_last(1).reliable(),
+                        move |msg: Int32| {
+                            let sink = Arc::clone(&sink);
+                            async move {
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                                sink.lock().unwrap().push(msg.data);
+                            }
+                        },
+                    )
+                    .unwrap();
+                Box::new(subscription)
+            });
+        assert_kept_up_with_latest(&received);
+    }
+
+    #[test]
+    fn test_slow_worker_subscription_respects_keep_last() {
+        use crate::*;
+        use ros_env::example_interfaces::msg::Int32;
+
+        let received =
+            run_slow_keep_last_subscription("test_slow_worker_sub", |node, topic, sink| {
+                let worker = node.create_worker(());
+                let subscription = worker
+                    .create_subscription::<Int32, _>(
+                        topic.keep_last(1).reliable(),
+                        move |_: &mut (), msg: Int32| {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            sink.lock().unwrap().push(msg.data);
+                        },
+                    )
+                    .unwrap();
+                Box::new((worker, subscription))
+            });
+        assert_kept_up_with_latest(&received);
+    }
 }
